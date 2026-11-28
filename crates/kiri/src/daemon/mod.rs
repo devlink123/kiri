@@ -52,8 +52,12 @@ mod volumes;
 mod watch;
 
 use std::io;
+#[cfg(any(target_os = "linux", test))]
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -94,9 +98,163 @@ fn socket_path_for(override_path: Option<&std::ffi::OsStr>, linux_root: bool, ho
         return Ok(PathBuf::from(s));
     }
     if linux_root {
-        return Ok(PathBuf::from("/run/kiri/docker.sock"));
+        return Ok(PathBuf::from(LINUX_SERVICE_SOCKET));
     }
     home_socket_path_for(home)
+}
+
+/// Where the Linux system service listens (`contrib/linux/kiri.service`).
+/// The packaged unit sets `KIRI_SOCKET` to this path, so the daemon does
+/// not also bind `~/.kiri/run/docker.sock`; Docker Engine API clients that
+/// look in the user home (fuse-box's OCI/kiri driver among them) get there
+/// through [`link_user_engine_socket`].
+pub(crate) const LINUX_SERVICE_SOCKET: &str = "/run/kiri/docker.sock";
+
+/// Extra listener at `$HOME/.kiri/run/docker.sock` when the primary socket
+/// is `/run/kiri/docker.sock`. `KIRI_SOCKET` suppresses it so a test copy
+/// or the packaged unit (which sets `KIRI_SOCKET=/run/kiri/docker.sock`)
+/// does not also bind the user-home path as a second server.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn extra_home_socket_for(
+    override_path: Option<&std::ffi::OsStr>,
+    primary: &Path,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if override_path.is_some() {
+        return None;
+    }
+    home_socket_path_for(home).ok().filter(|p| p != primary)
+}
+
+/// Whether a client that found `discovered` should alias
+/// `$HOME/.kiri/run/docker.sock` to the Linux system socket.
+/// Custom `KIRI_SOCKET` values are left alone so tests and side-by-side
+/// engines do not clobber the user's Kiri socket.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn should_heal_home_engine_socket(kiri_socket: Option<&std::ffi::OsStr>, discovered: &Path) -> bool {
+    match kiri_socket {
+        Some(s) if s == std::ffi::OsStr::new(LINUX_SERVICE_SOCKET) => true,
+        Some(_) => false,
+        None => discovered == Path::new(LINUX_SERVICE_SOCKET),
+    }
+}
+
+/// Best-effort `$HOME/.kiri/run/docker.sock` → `/run/kiri/docker.sock` so a
+/// fuse-box-style client that looks in the user home reaches the Linux
+/// system engine. Failures are ignored: the caller still has `discovered`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn heal_home_engine_socket(kiri_socket: Option<&std::ffi::OsStr>, discovered: &Path, home: Option<&std::ffi::OsStr>) {
+    if !should_heal_home_engine_socket(kiri_socket, discovered) {
+        return;
+    }
+    let Some(home) = home else { return };
+    let _ = link_user_engine_socket(Path::new(home), Path::new(LINUX_SERVICE_SOCKET));
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn usable_user_home(home: &Path) -> bool {
+    home.is_absolute()
+        && home.parent().is_some()
+        && home != Path::new("/")
+        && home != Path::new("/nonexistent")
+        && home != Path::new("/var/lib/kiri-daemon")
+        && std::fs::metadata(home).is_ok_and(|m| m.is_dir())
+}
+
+/// Point `$home/.kiri/run/docker.sock` at `target` (typically
+/// `/run/kiri/docker.sock`) without replacing a live socket or a regular
+/// file. Replaces a symlink whose target is not `target`. Returns whether
+/// the home path now names `target`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn link_user_engine_socket(home: &Path, target: &Path) -> io::Result<bool> {
+    if !usable_user_home(home) || target.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    let state = home.join(crate::flavor::STATE.get());
+    let run = state.join("run");
+    let sock = run.join("docker.sock");
+    match std::fs::symlink_metadata(&sock) {
+        Ok(md) if md.file_type().is_symlink() => {
+            if std::fs::read_link(&sock).ok().as_deref() == Some(target) {
+                return Ok(true);
+            }
+        }
+        Ok(md) if md.file_type().is_socket() => return Ok(false),
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    ensure_private_dir(&state, home)?;
+    ensure_private_dir(&run, home)?;
+    let tmp = run.join(format!(".docker.sock.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp)?;
+    chown_to_home_owner(&tmp, home);
+    match std::fs::rename(&tmp, &sock) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ensure_private_dir(path: &Path, owner_home: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_dir() => Ok(()),
+        Ok(md) if md.file_type().is_symlink() => {
+            if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is not a directory", path.display())))
+            }
+        }
+        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is not a directory", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir(path)?;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            chown_to_home_owner(path, owner_home);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn chown_to_home_owner(path: &Path, home: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(md) = std::fs::metadata(home) else {
+        return;
+    };
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path; lchown does not follow the final symlink.
+    unsafe {
+        libc::lchown(c_path.as_ptr(), md.uid(), md.gid());
+    }
+}
+
+/// `sudo kiri daemon` without a user-home listener: alias the invoking user's
+/// `~/.kiri/run/docker.sock` to the system socket. The packaged unit has no
+/// `SUDO_UID`; `kiri host-access` and the CLI heal that case.
+#[cfg(target_os = "linux")]
+fn publish_home_engine_sockets(target: &Path) {
+    if target != Path::new(LINUX_SERVICE_SOCKET) {
+        return;
+    }
+    if let Some(uid) = sudo_uid_from(std::env::var_os("SUDO_UID").as_deref())
+        && let Some(home) = access::home_dir_for_uid(uid)
+    {
+        let _ = link_user_engine_socket(&home, target);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = Path::new(&home);
+        if usable_user_home(home) {
+            let _ = link_user_engine_socket(home, target);
+        }
+    }
 }
 
 /// Raises the soft open-file limit to the hard one, as Go does for dockerd.
@@ -195,11 +353,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut socket = socket_path()?;
     #[cfg(target_os = "linux")]
-    let mut extra_home_socket = if std::env::var_os("KIRI_SOCKET").is_none() {
-        home_socket_path().ok().filter(|p| p != &socket)
-    } else {
-        None
-    };
+    let mut extra_home_socket = extra_home_socket_for(std::env::var_os("KIRI_SOCKET").as_deref(), &socket, std::env::var_os("HOME").as_deref());
     if UnixStream::connect(&socket).is_ok() {
         #[cfg(target_os = "linux")]
         if let Some(home_sock) = extra_home_socket.take()
@@ -260,6 +414,8 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         }
         bind_daemon_socket(&path, access_group.as_deref()).ok().map(|l| (l, path))
     });
+    #[cfg(target_os = "linux")]
+    publish_home_engine_sockets(&socket);
     // Each member by name too, so one just added needn't sign in again; and
     // connections are checked against the group when made and while open, so
     // a member removed is let go at once, whatever the list still says.
@@ -1044,10 +1200,12 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::io::{Read, Write};
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     #[test]
     fn root_linux_default_socket_and_overrides() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(LINUX_SERVICE_SOCKET, crate::client::SERVICE_SOCKET);
         assert_eq!(socket_path_for(None, true, Some(OsStr::new("/root"))).unwrap(), PathBuf::from("/run/kiri/docker.sock"));
         assert_eq!(socket_path_for(None, true, None).unwrap(), PathBuf::from("/run/kiri/docker.sock"));
         assert_eq!(
@@ -1058,6 +1216,65 @@ mod tests {
             socket_path_for(None, false, Some(OsStr::new("/home/alice"))).unwrap(),
             PathBuf::from("/home/alice").join(crate::flavor::STATE.get()).join("run/docker.sock")
         );
+    }
+
+    #[test]
+    fn systemd_kiri_socket_suppresses_extra_home_listener() {
+        let home = OsStr::new("/home/alice");
+        let system = PathBuf::from(LINUX_SERVICE_SOCKET);
+        let expected = PathBuf::from("/home/alice").join(crate::flavor::STATE.get()).join("run/docker.sock");
+        assert_eq!(extra_home_socket_for(None, &system, Some(home)), Some(expected.clone()));
+        assert_eq!(extra_home_socket_for(Some(OsStr::new(LINUX_SERVICE_SOCKET)), &system, Some(home)), None);
+        assert_eq!(extra_home_socket_for(Some(OsStr::new("/tmp/kiri-test.sock")), &system, Some(home)), None);
+        assert_eq!(extra_home_socket_for(None, &expected, Some(home)), None);
+    }
+
+    #[test]
+    fn home_engine_socket_alias_is_for_the_system_socket_only() {
+        let system = Path::new(LINUX_SERVICE_SOCKET);
+        let home = Path::new("/home/alice/.kiri/run/docker.sock");
+        assert!(should_heal_home_engine_socket(None, system));
+        assert!(should_heal_home_engine_socket(Some(OsStr::new(LINUX_SERVICE_SOCKET)), system));
+        assert!(!should_heal_home_engine_socket(Some(OsStr::new("/tmp/kiri-test.sock")), system));
+        assert!(!should_heal_home_engine_socket(None, home));
+        assert!(!should_heal_home_engine_socket(Some(OsStr::new("/tmp/kiri-test.sock")), home));
+    }
+
+    #[test]
+    fn link_user_engine_socket_aliases_home_path_without_clobbering_a_live_socket() {
+        let dir = std::env::temp_dir().join(format!("kiri-home-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("engine.sock");
+        std::fs::write(&target, b"").unwrap();
+
+        assert!(link_user_engine_socket(&dir, &target).unwrap());
+        let sock = dir.join(crate::flavor::STATE.get()).join("run/docker.sock");
+        assert_eq!(std::fs::read_link(&sock).unwrap(), target);
+        assert!(link_user_engine_socket(&dir, &target).unwrap());
+
+        let home2 = dir.join("user2");
+        std::fs::create_dir_all(home2.join(crate::flavor::STATE.get()).join("run")).unwrap();
+        let live = home2.join(crate::flavor::STATE.get()).join("run/docker.sock");
+        let _listener = UnixListener::bind(&live).unwrap();
+        assert!(!link_user_engine_socket(&home2, &target).unwrap());
+        assert!(std::fs::symlink_metadata(&live).unwrap().file_type().is_socket());
+
+        let home3 = dir.join("user3");
+        std::fs::create_dir_all(home3.join(crate::flavor::STATE.get()).join("run")).unwrap();
+        let file = home3.join(crate::flavor::STATE.get()).join("run/docker.sock");
+        std::fs::write(&file, b"not a socket").unwrap();
+        assert!(!link_user_engine_socket(&home3, &target).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
+
+        let home4 = dir.join("user4");
+        std::fs::create_dir_all(home4.join(crate::flavor::STATE.get()).join("run")).unwrap();
+        let wrong = home4.join(crate::flavor::STATE.get()).join("run/docker.sock");
+        std::os::unix::fs::symlink("/tmp/other.sock", &wrong).unwrap();
+        assert!(link_user_engine_socket(&home4, &target).unwrap());
+        assert_eq!(std::fs::read_link(&wrong).unwrap(), target);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

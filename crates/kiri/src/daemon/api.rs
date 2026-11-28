@@ -5651,6 +5651,7 @@ mod tests {
         };
         let (got, ended) = exchange("GET /v1.44/_ping HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n");
         assert!(ended && got.starts_with("HTTP/1.1 200 ") && got.contains("Connection: close\r\n") && got.ends_with("OK"), "{got}");
+        assert!(got.contains("Api-Version:") && got.contains("Ostype: linux") && got.contains("Builder-Version: 1"), "{got}");
         let (got, ended) = exchange("GET /_ping HTTP/1.0\r\n\r\n");
         assert!(ended && got.starts_with("HTTP/1.1 200 ") && got.contains("Connection: close\r\n"), "{got}");
         // An error answer (with a body) closes the same way.

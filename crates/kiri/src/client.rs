@@ -39,14 +39,16 @@ pub fn socket() -> io::Result<PathBuf> {
     {
         let wsl_distro = std::env::var_os("WSL_DISTRO_NAME");
         let wsl_sockets_dir = PathBuf::from(crate::daemon::binds::wsl_kiri_dir()).join("sockets");
-        socket_for(
+        let path = socket_for(
             kiri_socket.as_deref(),
             Some(Path::new(SERVICE_SOCKET)),
             wsl_distro.as_deref(),
             Some(wsl_sockets_dir.as_path()),
             &[Path::new("/var/run/docker.sock"), Path::new("/run/docker.sock")],
             home.as_deref(),
-        )
+        )?;
+        crate::daemon::heal_home_engine_socket(kiri_socket.as_deref(), &path, home.as_deref());
+        Ok(path)
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -718,6 +718,32 @@ pub fn account_name(user: &str) -> io::Result<Option<String>> {
     }
 }
 
+/// Absolute home directory from a passwd record (`pw_dir`).
+pub(crate) fn home_from_passwd(pw_dir: *const c_char) -> Option<PathBuf> {
+    if pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: pw_dir is a NUL-terminated string in the lookup buffer.
+    let dir = unsafe { CStr::from_ptr(pw_dir) };
+    let path = PathBuf::from(OsStr::from_bytes(dir.to_bytes()));
+    path.is_absolute().then_some(path)
+}
+
+/// Home directory for `uid` from the user database.
+pub(crate) fn home_dir_for_uid(uid: u32) -> Option<PathBuf> {
+    // SAFETY: getpwuid_r with a passwd record and a buffer of the stated size.
+    let rec = unsafe { nss(|rec, buf, len, out| libc::getpwuid_r(uid, rec, buf, len, out)) }.ok()??;
+    home_from_passwd(rec.rec.pw_dir)
+}
+
+/// Home directory for `user` from the user database.
+pub(crate) fn home_dir_for_user(user: &str) -> Option<PathBuf> {
+    let name = CString::new(user).ok()?;
+    // SAFETY: getpwnam_r with a valid C string, a passwd record and a buffer of the stated size.
+    let rec = unsafe { nss(|rec, buf, len, out| libc::getpwnam_r(name.as_ptr(), rec, buf, len, out)) }.ok()??;
+    home_from_passwd(rec.rec.pw_dir)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ResolvedMembers {
     /// Sorted, deduplicated UIDs of all resolved members.
@@ -1972,6 +1998,21 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         // SAFETY: getuid cannot fail.
         assert_eq!(peer_uid(&a).unwrap(), unsafe { libc::getuid() });
+    }
+
+    #[test]
+    fn passwd_home_is_absolute_and_unknown_users_are_none() {
+        assert!(home_from_passwd(std::ptr::null()).is_none());
+        let abs = CString::new("/home/alice").unwrap();
+        assert_eq!(home_from_passwd(abs.as_ptr()).as_deref(), Some(Path::new("/home/alice")));
+        let rel = CString::new("home/alice").unwrap();
+        assert!(home_from_passwd(rel.as_ptr()).is_none());
+        assert!(home_dir_for_user("kiri-no-such-user-xyz").is_none());
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        if let Some(home) = home_dir_for_uid(uid) {
+            assert!(home.is_absolute(), "{}", home.display());
+        }
     }
 
     /// The real lookup, without the root and owner shortcuts. Skipped where
