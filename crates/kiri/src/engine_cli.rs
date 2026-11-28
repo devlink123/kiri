@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::client;
 
 pub const USAGE: &str = "\
-usage: kiri engine start              start Kiri's engine (waking the VM and held containers)
+usage: kiri engine start              start Kiri's engine (waking the VM and held containers; on Linux as root starts systemd kiri if down)
        kiri engine stop               stop containers and Kiri's engine until `kiri engine start`
        kiri engine restart            restart Kiri's engine (applying updated VM settings)
        kiri engine status [--json]    inspect engine state without waking a sleeping VM (exit 1 when stopped or not running)";
@@ -254,6 +254,22 @@ fn start_not_running_message() -> &'static str {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn should_try_linux_system_engine(alive: bool, euid: u32) -> bool {
+    !alive && euid == 0
+}
+
+#[cfg(target_os = "linux")]
+fn try_start_linux_system_engine() {
+    // SAFETY: geteuid cannot fail.
+    if !should_try_linux_system_engine(client::alive(), unsafe { libc::geteuid() }) {
+        return;
+    }
+    if let Err(e) = crate::hostaccess::ensure_engine() {
+        crate::diag::debug!("kiri system service did not start", error = e);
+    }
+}
+
 #[cfg(unix)]
 fn start_silent() -> io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -262,6 +278,10 @@ fn start_silent() -> io::Result<()> {
             let _ = std::fs::remove_file(d.join("stopped"));
         }
         crate::update::start_engine()?;
+    }
+    #[cfg(target_os = "linux")]
+    if !client::alive() {
+        try_start_linux_system_engine();
     }
     client::check_alive_with(start_not_running_message())?;
     let r = client::request("POST", "/kiri/wake", None)?;
@@ -581,6 +601,14 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
             assert_eq!(err.to_string(), USAGE);
         }
+    }
+
+    #[test]
+    fn linux_engine_start_bootstraps_the_system_service_only_as_root_when_down() {
+        assert!(should_try_linux_system_engine(false, 0));
+        assert!(!should_try_linux_system_engine(true, 0));
+        assert!(!should_try_linux_system_engine(false, 1000));
+        assert!(!should_try_linux_system_engine(true, 1000));
     }
 
     #[test]

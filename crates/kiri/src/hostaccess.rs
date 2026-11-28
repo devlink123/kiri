@@ -148,7 +148,7 @@ pub fn run(args: &[String]) -> io::Result<u8> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(io::Error::other(format!("needs root: sudo kiri host-access {}{user}", if restart { "--restart " } else { "" })));
     }
-    run_with(
+    let status = run_with(
         user,
         GROUP,
         crate::daemon::access::account_name,
@@ -161,7 +161,25 @@ pub fn run(args: &[String]) -> io::Result<u8> {
         || engine(restart),
         |group| crate::daemon::access::grant(Path::new(SOCKET), group),
         |line| println!("{line}"),
-    )
+    )?;
+    publish_user_home_engine_socket(user);
+    Ok(status)
+}
+
+/// Alias `$HOME/.kiri/run/docker.sock` for the named account onto the Linux
+/// system engine. The packaged unit sets `KIRI_SOCKET` and `HOME` so it does
+/// not bind that path itself.
+fn publish_user_home_engine_socket(user: &str) {
+    if let Some(home) = crate::daemon::access::home_dir_for_user(user) {
+        let _ = crate::daemon::link_user_engine_socket(&home, Path::new(SOCKET));
+    }
+}
+
+/// Start the packaged Linux engine if it is not answering. Used by
+/// `kiri engine start` as root so a fuse-box-style client can bring Kiri up
+/// without a separate `systemctl` invocation.
+pub fn ensure_engine() -> io::Result<()> {
+    engine(false)
 }
 
 /// The engine running and answering on its socket; with `restart`, a

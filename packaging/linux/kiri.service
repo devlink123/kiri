@@ -3,6 +3,9 @@
 # unix:///run/kiri/docker.sock:
 #   docker context create kiri --docker host=unix:///run/kiri/docker.sock
 # and, while no Docker engine has it, at /var/run/docker.sock too.
+# `KIRI_SOCKET` here suppresses a second listener at ~/.kiri/run/docker.sock.
+# `kiri host-access` and the kiri CLI alias that home path to this socket so
+# Docker Engine API clients that look in $HOME still find the engine.
 [Unit]
 Description=Kiri container engine
 Documentation=https://runkiri.com

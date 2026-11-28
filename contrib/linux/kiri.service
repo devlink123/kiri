@@ -5,6 +5,9 @@
 # Users in the `kiri` group:  docker context create kiri --docker host=unix:///run/kiri/docker.sock
 # Membership of the `kiri` group is root-equivalent (a member can mount any
 # path into a container as root), exactly like the `docker` group.
+# `KIRI_SOCKET` here suppresses a second listener at ~/.kiri/run/docker.sock.
+# `kiri host-access` and the kiri CLI alias that home path to this socket so
+# Docker Engine API clients that look in $HOME still find the engine.
 [Unit]
 Description=Kiri container engine
 Documentation=https://kiri.canestack.com
